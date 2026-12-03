@@ -25,6 +25,7 @@ from PySide6.QtCore import QObject, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
     QIcon,
+    QImage,
     QKeySequence,
     QPainter,
     QPen,
@@ -416,8 +417,12 @@ class ExternalCamera(PersistentPropertiesMixin, QObject):
         if self._last_frame is None:
             return None
 
-        img = qimage_from_frame(self._last_frame.bgr)
-        if not img:
+        bgr = np.ascontiguousarray(self._last_frame.bgr)
+        h, w, ch = bgr.shape
+        img = QImage(
+            bgr.tobytes(), w, h, w * ch, QImage.Format.Format_BGR888
+        ).convertToFormat(QImage.Format.Format_RGB32)
+        if img.isNull():
             return None
 
         return idx, img
@@ -636,7 +641,10 @@ class ExternalCameraPlugin(Plugin):
             if camera.display_mode == DisplayMode.DOCKED:
                 needs_dock_update = True
             elif camera.display_mode == DisplayMode.PIP:
-                self._render_pip(painter, camera, time_in_recording)
+                try:
+                    self._render_pip(painter, camera, time_in_recording)
+                except Exception:
+                    logger.exception("ExternalCameraPlugin: PiP render failed")
         if needs_dock_update and not self._dock_update_pending:
             self._dock_update_pending = True
             QTimer.singleShot(0, self._flush_docked_renders)
@@ -646,7 +654,10 @@ class ExternalCameraPlugin(Plugin):
         ts = self._last_rendered_time
         for camera in self._cameras:
             if camera.display_mode == DisplayMode.DOCKED:
-                self._render_docked(camera, ts)
+                try:
+                    self._render_docked(camera, ts)
+                except Exception:
+                    logger.exception("ExternalCameraPlugin: Docked render failed")
 
     def _render_docked(self, camera: ExternalCamera, time_in_recording: int) -> None:
         if camera._label is None:
