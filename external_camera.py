@@ -486,8 +486,10 @@ class ExternalCameraPlugin(Plugin):
         self._ext_homography_cache: dict[
             tuple[str, str, tuple[int, int]], np.ndarray
         ] = {}
+        self._ext_surf_to_cam_cache: dict[tuple[str, str], np.ndarray] = {}
 
         self.header_action = ListPropertyAppenderAction("cameras", "+ Add Camera")
+        self.add_overlay(self._render_surface_gaze_overlay)
 
     @property
     @property_params(widget=None)
@@ -672,8 +674,14 @@ class ExternalCameraPlugin(Plugin):
         if label_size.width() <= 0 or label_size.height() <= 0:
             return
 
+        scene_idx = (
+            self.get_scene_idx_for_time(time_in_recording)
+            if self.recording is not None
+            else -1
+        )
         state = (
             idx,
+            scene_idx,
             label_size,
             camera.opacity,
             camera.rotation,
@@ -1054,6 +1062,7 @@ class ExternalCameraPlugin(Plugin):
         self._surface_camera_name = ""
         self._ext_marker_cache.clear()
         self._ext_homography_cache.clear()
+        self._ext_surf_to_cam_cache.clear()
         for row, _combo in list(self._surface_selectors):
             with contextlib.suppress(RuntimeError):
                 parent = row.parentWidget()
@@ -1160,3 +1169,107 @@ class ExternalCameraPlugin(Plugin):
             return None
 
         return cv2.warpPerspective(bgr, homography, (render_w, render_h))
+
+    def _get_surface_to_ext_homography(
+        self, camera: ExternalCamera, surface: Any, time_in_recording: int
+    ) -> tuple[np.ndarray, int, int] | None:
+        if surface.tracker_surface is None:
+            return None
+        frame_res = self._get_ext_frame_bgr(camera, time_in_recording)
+        if frame_res is None:
+            return None
+        ext_idx, bgr = frame_res
+        ext_h, ext_w = bgr.shape[:2]
+
+        key = (camera.video_path, surface.uid)
+        h_s2e = self._ext_surf_to_cam_cache.get(key)
+        cached = self._ext_marker_cache.get(camera.video_path)
+        need_detect = h_s2e is None or cached is None or abs(ext_idx - cached[0]) >= 30
+
+        if need_detect:
+            if cached is not None and cached[0] == ext_idx:
+                detections = cached[1]
+            else:
+                gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+                detections = self._get_apriltag_detector().detect(gray)
+                self._ext_marker_cache[camera.video_path] = (ext_idx, detections)
+
+            surf_markers = surface.tracker_surface.markers
+            matched = [d for d in detections if d.tag_id in surf_markers]
+            if matched:
+                surf_pts = np.vstack([surf_markers[d.tag_id] for d in matched]).astype(
+                    np.float64
+                )
+                ext_pts = np.vstack([d.corners for d in matched]).astype(np.float64)
+                new_h, _ = cv2.findHomography(surf_pts, ext_pts)
+                if new_h is not None:
+                    h_s2e = new_h
+                    self._ext_surf_to_cam_cache[key] = new_h
+
+        return (h_s2e, ext_w, ext_h) if h_s2e is not None else None
+
+    def _render_surface_gaze_overlay(
+        self,
+        painter: QPainter,
+        width: float,
+        height: float,
+        time_in_recording: int,
+        cam_name: str,
+    ) -> None:
+        if self.recording is None:
+            return
+        st = Plugin.get_instance_by_name("SurfaceTrackingPlugin")
+        gaze_plugin = Plugin.get_instance_by_name("GazeDataPlugin")
+        if st is None or gaze_plugin is None or not getattr(st, "surfaces", None):
+            return
+
+        camera = next((c for c in self._cameras if c.name == cam_name), None)
+        if camera is None:
+            return
+
+        scene_idx = self.get_scene_idx_for_time(time_in_recording)
+        if scene_idx < 0 or scene_idx >= len(self.recording.scene):
+            return
+
+        scene_gazes = gaze_plugin.get_gazes_for_scene(scene_idx).point
+        if len(scene_gazes) == 0:
+            return
+
+        from pupil_labs.camera import perspective_transform
+
+        st_cam = st.camera
+        undist_gazes = st_cam.undistort_points(scene_gazes)
+        scene_w = float(self.recording.scene.width)
+        scene_h = float(self.recording.scene.height)
+        offset_gazes = undist_gazes + np.array([
+            gaze_plugin.offset_x * scene_w,
+            gaze_plugin.offset_y * scene_h,
+        ])
+
+        for surface in st.surfaces:
+            locs = st.surface_locations.get(surface.uid)
+            if not locs or scene_idx >= len(locs) or locs[scene_idx] is None:
+                continue
+            s2e_res = self._get_surface_to_ext_homography(
+                camera, surface, time_in_recording
+            )
+            if s2e_res is None:
+                continue
+            h_s2e, ext_w, ext_h = s2e_res
+            img_to_surf = locs[scene_idx][0]
+
+            painter.save()
+            try:
+                painter.scale(width / ext_w, height / ext_h)
+                for viz in getattr(gaze_plugin, "_visualizations", []):
+                    base_pts = offset_gazes if viz.use_offset else undist_gazes
+                    surf_pts = perspective_transform(base_pts, img_to_surf)
+                    in_bounds = np.all((surf_pts >= -0.2) & (surf_pts <= 1.2), axis=1)
+                    if not np.any(in_bounds):
+                        continue
+                    ext_pts = perspective_transform(surf_pts[in_bounds], h_s2e)
+                    agg_pts = viz._aggregation.apply(ext_pts)
+                    if len(agg_pts) > 0:
+                        viz.render(painter, agg_pts)
+            finally:
+                painter.restore()
