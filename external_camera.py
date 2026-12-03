@@ -21,7 +21,7 @@ from pupil_labs.neon_player import Plugin, action
 from pupil_labs.neon_player.ui import ListPropertyAppenderAction
 from pupil_labs.neon_player.utilities import qimage_from_frame
 from pupil_labs.neon_recording import NeonRecording, match_ts
-from PySide6.QtCore import QObject, QRectF, Qt, Signal
+from PySide6.QtCore import QObject, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
     QIcon,
@@ -364,6 +364,10 @@ class ExternalCamera(PersistentPropertiesMixin, QObject):
                 main_window.addDockWidget(
                     Qt.DockWidgetArea.RightDockWidgetArea, self._dock
                 )
+                with contextlib.suppress(Exception):
+                    main_window.resizeDocks(
+                        [self._dock], [320], Qt.Orientation.Horizontal
+                    )
         else:
             self.close_dock(main_window)
 
@@ -460,6 +464,7 @@ class ExternalCameraPlugin(Plugin):
         self._start_scale = 1.0
         self._drag_camera: ExternalCamera | None = None
         self._last_rendered_time = 0
+        self._dock_update_pending = False
         self._signals_connected = False
 
         self._shortcut_h: QShortcut | None = None
@@ -622,11 +627,22 @@ class ExternalCameraPlugin(Plugin):
 
     def render(self, painter: QPainter, time_in_recording: int) -> None:
         self._last_rendered_time = time_in_recording
+        needs_dock_update = False
         for camera in self._cameras:
             if camera.display_mode == DisplayMode.DOCKED:
-                self._render_docked(camera, time_in_recording)
+                needs_dock_update = True
             elif camera.display_mode == DisplayMode.PIP:
                 self._render_pip(painter, camera, time_in_recording)
+        if needs_dock_update and not self._dock_update_pending:
+            self._dock_update_pending = True
+            QTimer.singleShot(0, self._flush_docked_renders)
+
+    def _flush_docked_renders(self) -> None:
+        self._dock_update_pending = False
+        ts = self._last_rendered_time
+        for camera in self._cameras:
+            if camera.display_mode == DisplayMode.DOCKED:
+                self._render_docked(camera, ts)
 
     def _render_docked(self, camera: ExternalCamera, time_in_recording: int) -> None:
         if camera._label is None:
