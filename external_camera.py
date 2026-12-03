@@ -503,6 +503,7 @@ class ExternalCameraPlugin(Plugin):
             return
         self._surface_camera_name = val
         self._sync_surface_combos()
+        self.invalidate_overlays()
         self._refresh_surface_views()
         self.changed.emit()
 
@@ -1216,7 +1217,11 @@ class ExternalCameraPlugin(Plugin):
         time_in_recording: int,
         cam_name: str,
     ) -> None:
-        if self.recording is None:
+        if (
+            self.recording is None
+            or not self._surface_camera_name
+            or cam_name != self._surface_camera_name
+        ):
             return
         st = Plugin.get_instance_by_name("SurfaceTrackingPlugin")
         gaze_plugin = Plugin.get_instance_by_name("GazeDataPlugin")
