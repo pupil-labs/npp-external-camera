@@ -13,7 +13,9 @@ from pathlib import Path
 from typing import Any
 
 import av
+import cv2
 import numpy as np
+import pupil_apriltags
 import pupil_labs.video as plv
 from pupil_labs.neon_player import Plugin, action
 from pupil_labs.neon_player.ui import ListPropertyAppenderAction
@@ -30,7 +32,15 @@ from PySide6.QtGui import (
     QShortcut,
     QTransform,
 )
-from PySide6.QtWidgets import QDockWidget, QLabel, QMessageBox, QSizePolicy
+from PySide6.QtWidgets import (
+    QComboBox,
+    QDockWidget,
+    QHBoxLayout,
+    QLabel,
+    QMessageBox,
+    QSizePolicy,
+    QWidget,
+)
 from qt_property_widgets.utilities import (
     PersistentPropertiesMixin,
     action_params,
@@ -38,8 +48,11 @@ from qt_property_widgets.utilities import (
 )
 from qt_property_widgets.widgets import DynamicComboWidget
 
+from pupil_labs import neon_player
+
 logger = logging.getLogger(__name__)
 VIDEO_SUFFIXES = (".mov", ".mp4")
+SCENE_CROP_LABEL = "Scene Camera (Crop)"
 OverlayPainter = Callable[[QPainter, float, float, int, str], None]
 
 
@@ -104,6 +117,85 @@ def patch_pl_video():
 
 
 patch_pl_video()
+
+
+def _make_patched_surface_render(orig_render: Callable, mm_utils: Any) -> Callable:
+    @functools.wraps(orig_render)
+    def patched_render(self, painter: QPainter, time_in_recording: int = -1) -> None:
+        ext = Plugin.get_instance_by_name("ExternalCameraPlugin")
+        ext_crop = (
+            ext._crop_surface_from_external(self, time_in_recording)
+            if ext is not None and getattr(ext, "_surface_camera_name", "")
+            else None
+        )
+        if ext_crop is None:
+            orig_render(self, painter, time_in_recording)
+            return
+        cam = self.tracker_plugin.camera
+        orig_undist = cam.undistort_image
+        orig_crop = mm_utils.crop_image
+        cam.undistort_image = lambda _img: ext_crop
+        mm_utils.crop_image = lambda *_a, **_kw: ext_crop
+        try:
+            orig_render(self, painter, time_in_recording)
+        finally:
+            cam.undistort_image = orig_undist
+            mm_utils.crop_image = orig_crop
+
+    return patched_render
+
+
+def _patch_surface_tracking() -> None:
+    """Hook SurfaceTrackingPlugin to optionally use a cropped external camera."""
+    try:
+        from pupil_labs.marker_mapper import utils as mm_utils
+        from pupil_labs.neon_player.plugins.surface_tracking.tracked_surface import (
+            TrackedSurface,
+        )
+        from pupil_labs.neon_player.plugins.surface_tracking.ui import (
+            SurfaceViewWindow,
+        )
+        from pupil_labs.neon_player.ui.settings_panel import SettingsPanel
+    except ImportError:
+        logger.debug("ExternalCameraPlugin: SurfaceTrackingPlugin not available.")
+        return
+
+    if getattr(TrackedSurface, "_is_patched_for_external_camera", False):
+        return
+
+    TrackedSurface.render = _make_patched_surface_render(
+        TrackedSurface.render, mm_utils
+    )
+    TrackedSurface._is_patched_for_external_camera = True
+
+    orig_view_init = SurfaceViewWindow.__init__
+
+    @functools.wraps(orig_view_init)
+    def patched_view_init(self, surface: Any) -> None:
+        orig_view_init(self, surface)
+        ext = Plugin.get_instance_by_name("ExternalCameraPlugin")
+        if ext is not None:
+            ext._attach_surface_view_selector(self)
+
+    SurfaceViewWindow.__init__ = patched_view_init
+
+    orig_add_settings = SettingsPanel.add_plugin_settings
+
+    @functools.wraps(orig_add_settings)
+    def patched_add_settings(self, instance: Plugin) -> None:
+        orig_add_settings(self, instance)
+        if instance.__class__.__name__ == "SurfaceTrackingPlugin":
+            ext = Plugin.get_instance_by_name("ExternalCameraPlugin")
+            if ext is not None:
+                ext._attach_surface_sidebar_selector()
+
+    SettingsPanel.add_plugin_settings = patched_add_settings
+    logger.info(
+        "ExternalCameraPlugin: Hooked SurfaceTrackingPlugin for external camera video."
+    )
+
+
+_patch_surface_tracking()
 
 
 class ExternalCamera(PersistentPropertiesMixin, QObject):
@@ -373,7 +465,30 @@ class ExternalCameraPlugin(Plugin):
         self._shortcut_h: QShortcut | None = None
         self._shortcut_l: QShortcut | None = None
 
+        self._surface_camera_name: str = ""
+        self._surface_selectors: list[tuple[QWidget, QComboBox]] = []
+        self._apriltag_detector: Any = None
+        self._ext_marker_cache: dict[str, tuple[int, list[Any]]] = {}
+        self._ext_homography_cache: dict[
+            tuple[str, str, tuple[int, int]], np.ndarray
+        ] = {}
+
         self.header_action = ListPropertyAppenderAction("cameras", "+ Add Camera")
+
+    @property
+    @property_params(widget=None)
+    def surface_camera_name(self) -> str:
+        return self._surface_camera_name
+
+    @surface_camera_name.setter
+    def surface_camera_name(self, value: str) -> None:
+        val = str(value) if value else ""
+        if val == self._surface_camera_name:
+            return
+        self._surface_camera_name = val
+        self._sync_surface_combos()
+        self._refresh_surface_views()
+        self.changed.emit()
 
     @property
     @property_params(
@@ -408,6 +523,7 @@ class ExternalCameraPlugin(Plugin):
         if main_window is not None:
             for camera in self._cameras:
                 camera.sync_dock(main_window)
+        self._refresh_surface_combos()
         self.changed.emit()
 
     def add_overlay(self, painter: OverlayPainter) -> None:
@@ -468,6 +584,14 @@ class ExternalCameraPlugin(Plugin):
         self._shortcut_l = QShortcut(QKeySequence("Shift+L"), self.app.main_window)
         self._shortcut_l.activated.connect(self.next_frame)
 
+        self._attach_surface_sidebar_selector()
+
+    def get_shortcuts(self) -> dict[str, str]:
+        return {
+            "Previous external camera frame": "Shift+H",
+            "Next external camera frame": "Shift+L",
+        }
+
     def on_disabled(self) -> None:
         main_window = getattr(self.app, "main_window", None)
         if main_window is not None:
@@ -493,6 +617,8 @@ class ExternalCameraPlugin(Plugin):
             self._shortcut_l.setEnabled(False)
             self._shortcut_l.deleteLater()
             self._shortcut_l = None
+
+        self._detach_surface_tracker_ui()
 
     def render(self, painter: QPainter, time_in_recording: int) -> None:
         self._last_rendered_time = time_in_recording
@@ -792,3 +918,206 @@ class ExternalCameraPlugin(Plugin):
     @action_params(compact=True, icon=QIcon.fromTheme("media-seek-forward"))
     def next_frame(self):
         self._step_frame(forward=True)
+
+    # ------------------------------------------------------------------ #
+    # Surface Tracker External Camera Addon                              #
+    # ------------------------------------------------------------------ #
+
+    def _make_surface_selector_widget(
+        self, label_text: str
+    ) -> tuple[QWidget, QComboBox]:
+        row = QWidget()
+        layout = QHBoxLayout(row)
+        layout.setContentsMargins(0, 2, 0, 4)
+        layout.addWidget(QLabel(label_text))
+        combo = QComboBox()
+        layout.addWidget(combo, 1)
+        self._populate_surface_combo(combo)
+        combo.currentIndexChanged.connect(
+            lambda idx, c=combo: self._on_surface_combo_changed(c, idx)
+        )
+        entry = (row, combo)
+        self._surface_selectors.append(entry)
+        row.destroyed.connect(lambda _=None, e=entry: self._drop_surface_selector(e))
+        return row, combo
+
+    def _drop_surface_selector(self, entry: tuple[QWidget, QComboBox]) -> None:
+        with contextlib.suppress(ValueError):
+            self._surface_selectors.remove(entry)
+
+    def _populate_surface_combo(self, combo: QComboBox) -> None:
+        combo.blockSignals(True)
+        try:
+            combo.clear()
+            combo.addItem(SCENE_CROP_LABEL, "")
+            for cam in self._cameras:
+                if cam.video_path:
+                    combo.addItem(cam.name, cam.name)
+            idx = combo.findData(self._surface_camera_name)
+            combo.setCurrentIndex(max(idx, 0))
+        finally:
+            combo.blockSignals(False)
+
+    def _refresh_surface_combos(self) -> None:
+        valid_names = {c.name for c in self._cameras if c.video_path}
+        if self._surface_camera_name and self._surface_camera_name not in valid_names:
+            self._surface_camera_name = ""
+        for _row, combo in list(self._surface_selectors):
+            with contextlib.suppress(RuntimeError):
+                self._populate_surface_combo(combo)
+
+    def _sync_surface_combos(self) -> None:
+        for _row, combo in list(self._surface_selectors):
+            with contextlib.suppress(RuntimeError):
+                combo.blockSignals(True)
+                try:
+                    idx = combo.findData(self._surface_camera_name)
+                    combo.setCurrentIndex(max(idx, 0))
+                finally:
+                    combo.blockSignals(False)
+
+    def _on_surface_combo_changed(self, combo: QComboBox, idx: int) -> None:
+        data = combo.itemData(idx)
+        self.surface_camera_name = str(data) if data else ""
+
+    def _refresh_surface_views(self) -> None:
+        st = Plugin.get_instance_by_name("SurfaceTrackingPlugin")
+        if st is None:
+            return
+        for surface in getattr(st, "surfaces", []):
+            win = getattr(surface, "preview_window", None)
+            if win is not None and hasattr(win, "view_widget"):
+                with contextlib.suppress(RuntimeError):
+                    win.view_widget.update()
+
+    def _attach_surface_sidebar_selector(self) -> None:
+        main_window = getattr(self.app, "main_window", None)
+        panel = getattr(main_window, "settings_panel", None)
+        expanders = getattr(panel, "plugin_class_expanders", None)
+        if not expanders or "SurfaceTrackingPlugin" not in expanders:
+            return
+        expander = expanders["SurfaceTrackingPlugin"]
+        content = getattr(expander, "content_widget", None)
+        layout = content.layout() if content is not None else expander.layout()
+        if layout is None or getattr(expander, "_ext_cam_selector", None) is not None:
+            return
+        row, _ = self._make_surface_selector_widget("Surface Video:")
+        layout.addWidget(row)
+        expander._ext_cam_selector = row
+
+    def _attach_surface_view_selector(self, view_window: Any) -> None:
+        layout = getattr(view_window, "options_container_layout", None)
+        if (
+            layout is None
+            or getattr(view_window, "_ext_cam_selector", None) is not None
+        ):
+            return
+        row, _ = self._make_surface_selector_widget("Video Source:")
+        layout.insertWidget(0, row)
+        view_window._ext_cam_selector = row
+
+    def _detach_surface_tracker_ui(self) -> None:
+        self._surface_camera_name = ""
+        self._ext_marker_cache.clear()
+        self._ext_homography_cache.clear()
+        for row, _combo in list(self._surface_selectors):
+            with contextlib.suppress(RuntimeError):
+                parent = row.parentWidget()
+                if (
+                    parent is not None
+                    and getattr(parent, "_ext_cam_selector", None) is row
+                ):
+                    parent._ext_cam_selector = None
+                row.setParent(None)
+                row.deleteLater()
+        self._surface_selectors.clear()
+        main_window = getattr(self.app, "main_window", None)
+        panel = getattr(main_window, "settings_panel", None)
+        expanders = getattr(panel, "plugin_class_expanders", None)
+        if expanders and "SurfaceTrackingPlugin" in expanders:
+            expanders["SurfaceTrackingPlugin"]._ext_cam_selector = None
+        self._refresh_surface_views()
+
+    def _get_apriltag_detector(self) -> Any:
+        if self._apriltag_detector is None:
+            self._apriltag_detector = pupil_apriltags.Detector(
+                families="tag36h11",
+                nthreads=2,
+                quad_decimate=2.0,
+                decode_sharpening=1.0,
+            )
+        return self._apriltag_detector
+
+    def _get_ext_frame_bgr(
+        self, camera: ExternalCamera, time_in_recording: int
+    ) -> tuple[int, np.ndarray] | None:
+        if camera.reader is None or len(camera.timestamps) == 0:
+            return None
+        idx = int(np.searchsorted(camera.timestamps, time_in_recording))
+        if idx >= len(camera.timestamps):
+            idx = len(camera.timestamps) - 1
+        elif idx > 0 and camera.timestamps[idx] > time_in_recording:
+            idx -= 1
+        if idx != camera._last_idx:
+            try:
+                camera._last_frame = camera.reader[idx]
+                camera._last_idx = idx
+            except Exception:
+                logger.exception(f"ExternalCamera: Error reading frame {idx}")
+                return None
+        if (
+            camera._last_frame is None
+            or getattr(camera._last_frame, "bgr", None) is None
+        ):
+            return None
+        return idx, camera._last_frame.bgr
+
+    def _crop_surface_from_external(
+        self, surface: Any, time_in_recording: int
+    ) -> np.ndarray | None:
+        if not self._surface_camera_name or surface.tracker_surface is None:
+            return None
+        camera = next(
+            (c for c in self._cameras if c.name == self._surface_camera_name), None
+        )
+        if camera is None:
+            return None
+
+        render_w, render_h = surface.preview_options.render_size
+        if render_w <= 0 or render_h <= 0:
+            return None
+
+        if time_in_recording == -1:
+            time_in_recording = neon_player.instance().current_ts
+
+        frame_res = self._get_ext_frame_bgr(camera, time_in_recording)
+        if frame_res is None:
+            return None
+        ext_idx, bgr = frame_res
+
+        cached = self._ext_marker_cache.get(camera.video_path)
+        if cached is not None and cached[0] == ext_idx:
+            detections = cached[1]
+        else:
+            gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+            detections = self._get_apriltag_detector().detect(gray)
+            self._ext_marker_cache[camera.video_path] = (ext_idx, detections)
+
+        surf_markers = surface.tracker_surface.markers
+        matched = [d for d in detections if d.tag_id in surf_markers]
+        h_key = (camera.video_path, surface.uid, (render_w, render_h))
+
+        if matched:
+            src_pts = np.vstack([d.corners for d in matched]).astype(np.float64)
+            dst_pts = np.vstack([surf_markers[d.tag_id] for d in matched]).astype(
+                np.float64
+            ) * np.array([render_w, render_h], dtype=np.float64)
+            homography, _ = cv2.findHomography(src_pts, dst_pts)
+            if homography is not None:
+                self._ext_homography_cache[h_key] = homography
+
+        homography = self._ext_homography_cache.get(h_key)
+        if homography is None:
+            return None
+
+        return cv2.warpPerspective(bgr, homography, (render_w, render_h))
