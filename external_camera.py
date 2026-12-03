@@ -19,9 +19,8 @@ import pupil_apriltags
 import pupil_labs.video as plv
 from pupil_labs.neon_player import Plugin, action
 from pupil_labs.neon_player.ui import ListPropertyAppenderAction
-from pupil_labs.neon_player.utilities import qimage_from_frame
 from pupil_labs.neon_recording import NeonRecording, match_ts
-from PySide6.QtCore import QObject, QRectF, Qt, QTimer, Signal
+from PySide6.QtCore import QObject, QRectF, QSize, Qt, QTimer, Signal
 from PySide6.QtGui import (
     QColor,
     QIcon,
@@ -29,7 +28,6 @@ from PySide6.QtGui import (
     QKeySequence,
     QPainter,
     QPen,
-    QPixmap,
     QShortcut,
     QTransform,
 )
@@ -58,16 +56,64 @@ SCENE_CROP_LABEL = "Scene Camera (Crop)"
 OverlayPainter = Callable[[QPainter, float, float, int, str], None]
 
 
-class DockLabel(QLabel):
+class DockLabel(QWidget):
     def __init__(self, camera: "ExternalCamera", plugin: "ExternalCameraPlugin"):
         super().__init__()
         self.camera = camera
         self.plugin = plugin
+        self._image: QImage | None = None
+        self._time_ns: int = 0
+        self.setSizePolicy(QSizePolicy.Policy.Expanding, QSizePolicy.Policy.Expanding)
 
-    def resizeEvent(self, event):
-        super().resizeEvent(event)
-        if self.plugin and self.camera:
-            self.plugin._render_docked(self.camera, self.plugin._last_rendered_time)
+    def minimumSizeHint(self) -> QSize:
+        return QSize(120, 120)
+
+    def sizeHint(self) -> QSize:
+        return QSize(320, 240)
+
+    def set_frame(self, image: QImage | None, time_ns: int) -> None:
+        self._image = image
+        self._time_ns = time_ns
+        self.update()
+
+    def paintEvent(self, event) -> None:
+        if self._image is None or self._image.isNull():
+            return
+
+        w, h = float(self.width()), float(self.height())
+        iw, ih = float(self._image.width()), float(self._image.height())
+        if w <= 0 or h <= 0 or iw <= 0 or ih <= 0:
+            return
+
+        rad = math.radians(self.camera.rotation)
+        cos_a = abs(math.cos(rad))
+        sin_a = abs(math.sin(rad))
+        rot_w = iw * cos_a + ih * sin_a
+        rot_h = iw * sin_a + ih * cos_a
+        if rot_w <= 0 or rot_h <= 0:
+            return
+
+        fit = min(w / rot_w, h / rot_h)
+        base_w = iw * fit
+        base_h = ih * fit
+
+        painter = QPainter(self)
+        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        painter.setOpacity(self.camera.opacity)
+
+        painter.translate(w / 2.0, h / 2.0)
+        painter.rotate(self.camera.rotation)
+
+        rect = QRectF(-base_w / 2.0, -base_h / 2.0, base_w, base_h)
+        painter.drawImage(rect, self._image)
+
+        if self.plugin and self.plugin._overlays:
+            painter.translate(rect.topLeft())
+            for overlay in self.plugin._overlays:
+                overlay(painter, base_w, base_h, self._time_ns, self.camera.name)
+
+        painter.end()
 
 
 class ModifyDirection(Flag):
@@ -223,7 +269,7 @@ class ExternalCamera(PersistentPropertiesMixin, QObject):
         self._last_idx = -1
         self._last_frame: plv.VideoFrame | None = None
         self._dock: QDockWidget | None = None
-        self._label: QLabel | None = None
+        self._label: DockLabel | None = None
         self._dock_state: tuple | None = None
 
         self._adopt_first_detected()
@@ -322,6 +368,9 @@ class ExternalCamera(PersistentPropertiesMixin, QObject):
         self.timestamps = np.zeros(0, dtype=np.int64)
         self._last_idx = -1
         self._last_frame = None
+        self._dock_state = None
+        if self._label is not None:
+            self._label.set_frame(None, 0)
 
         if not self._video_path:
             return
@@ -360,10 +409,6 @@ class ExternalCamera(PersistentPropertiesMixin, QObject):
                 self._dock = QDockWidget("External Camera", main_window)
                 plugin = Plugin.get_instance_by_name("ExternalCameraPlugin")
                 self._label = DockLabel(self, plugin)
-                self._label.setAlignment(Qt.AlignmentFlag.AlignCenter)
-                self._label.setSizePolicy(
-                    QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Ignored
-                )
                 self._dock.setWidget(self._label)
                 main_window.addDockWidget(
                     Qt.DockWidgetArea.RightDockWidgetArea, self._dock
@@ -372,6 +417,11 @@ class ExternalCamera(PersistentPropertiesMixin, QObject):
                 with contextlib.suppress(Exception):
                     main_window.resizeDocks(
                         [self._dock], [320], Qt.Orientation.Horizontal
+                    )
+                if plugin is not None:
+                    QTimer.singleShot(
+                        0,
+                        lambda p=plugin: p._render_docked(self, p._last_rendered_time),
                     )
         else:
             self.close_dock(main_window)
@@ -671,10 +721,6 @@ class ExternalCameraPlugin(Plugin):
             return
         idx, img = res
 
-        label_size = camera._label.size()
-        if label_size.width() <= 0 or label_size.height() <= 0:
-            return
-
         scene_idx = (
             self.get_scene_idx_for_time(time_in_recording)
             if self.recording is not None
@@ -683,49 +729,14 @@ class ExternalCameraPlugin(Plugin):
         state = (
             idx,
             scene_idx,
-            label_size,
             camera.opacity,
             camera.rotation,
-            camera.scale,
             self._overlay_revision,
         )
         if state == camera._dock_state:
             return
         camera._dock_state = state
-
-        pixmap = QPixmap(label_size)
-        pixmap.fill(Qt.GlobalColor.transparent)
-
-        painter = QPainter(pixmap)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
-        painter.setOpacity(camera.opacity)
-
-        img_aspect = img.width() / img.height()
-        label_aspect = label_size.width() / label_size.height()
-        if img_aspect > label_aspect:
-            base_w = label_size.width()
-            base_h = base_w / img_aspect
-        else:
-            base_h = label_size.height()
-            base_w = base_h * img_aspect
-
-        cx, cy = label_size.width() / 2, label_size.height() / 2
-        painter.translate(cx, cy)
-        painter.rotate(camera.rotation)
-        painter.scale(camera.scale, camera.scale)
-        painter.translate(-cx, -cy)
-
-        rect = QRectF(cx - base_w / 2, cy - base_h / 2, base_w, base_h)
-        painter.drawImage(rect, img)
-
-        if self._overlays:
-            painter.translate(rect.topLeft())
-            for overlay in self._overlays:
-                overlay(painter, base_w, base_h, time_in_recording, camera.name)
-
-        painter.end()
-        camera._label.setPixmap(pixmap)
+        camera._label.set_frame(img, time_in_recording)
 
     def _render_pip(
         self, painter: QPainter, camera: ExternalCamera, time_in_recording: int
