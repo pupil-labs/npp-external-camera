@@ -1263,10 +1263,14 @@ class ExternalCameraPlugin(Plugin):
             h_s2e, ext_w, ext_h = s2e_res
             img_to_surf = locs[scene_idx][0]
 
+            viz_list = getattr(
+                getattr(surface, "preview_options", None), "visualizations", None
+            ) or getattr(gaze_plugin, "_visualizations", [])
+
             painter.save()
             try:
                 painter.scale(width / ext_w, height / ext_h)
-                for viz in getattr(gaze_plugin, "_visualizations", []):
+                for viz in viz_list:
                     base_pts = offset_gazes if viz.use_offset else undist_gazes
                     surf_pts = perspective_transform(base_pts, img_to_surf)
                     in_bounds = np.all((surf_pts >= -0.2) & (surf_pts <= 1.2), axis=1)
