@@ -35,6 +35,7 @@ from PySide6.QtGui import (
 from PySide6.QtWidgets import (
     QComboBox,
     QDockWidget,
+    QGridLayout,
     QHBoxLayout,
     QLabel,
     QMessageBox,
@@ -344,6 +345,7 @@ class ExternalCamera(PersistentPropertiesMixin, QObject):
             self.reader = None
 
     def close_dock(self, main_window) -> None:
+        self._dock_state = None
         if self._dock:
             main_window.removeDockWidget(self._dock)
             self._dock.deleteLater()
@@ -353,6 +355,7 @@ class ExternalCamera(PersistentPropertiesMixin, QObject):
     def sync_dock(self, main_window) -> None:
         if self._display_mode == DisplayMode.DOCKED:
             if not self._dock:
+                self._dock_state = None
                 self._dock = QDockWidget("External Camera", main_window)
                 plugin = Plugin.get_instance_by_name("ExternalCameraPlugin")
                 self._label = DockLabel(self, plugin)
@@ -364,6 +367,7 @@ class ExternalCamera(PersistentPropertiesMixin, QObject):
                 main_window.addDockWidget(
                     Qt.DockWidgetArea.RightDockWidgetArea, self._dock
                 )
+                self._dock.show()
                 with contextlib.suppress(Exception):
                     main_window.resizeDocks(
                         [self._dock], [320], Qt.Orientation.Horizontal
@@ -1018,7 +1022,10 @@ class ExternalCameraPlugin(Plugin):
         if layout is None or getattr(expander, "_ext_cam_selector", None) is not None:
             return
         row, _ = self._make_surface_selector_widget("Surface Video:")
-        layout.addWidget(row)
+        if isinstance(layout, QGridLayout):
+            layout.addWidget(row, layout.rowCount(), 0, 1, max(1, layout.columnCount()))
+        else:
+            layout.addWidget(row)
         expander._ext_cam_selector = row
 
     def _attach_surface_view_selector(self, view_window: Any) -> None:
@@ -1111,28 +1118,33 @@ class ExternalCameraPlugin(Plugin):
             return None
         ext_idx, bgr = frame_res
 
-        cached = self._ext_marker_cache.get(camera.video_path)
-        if cached is not None and cached[0] == ext_idx:
-            detections = cached[1]
-        else:
-            gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-            detections = self._get_apriltag_detector().detect(gray)
-            self._ext_marker_cache[camera.video_path] = (ext_idx, detections)
-
-        surf_markers = surface.tracker_surface.markers
-        matched = [d for d in detections if d.tag_id in surf_markers]
         h_key = (camera.video_path, surface.uid, (render_w, render_h))
-
-        if matched:
-            src_pts = np.vstack([d.corners for d in matched]).astype(np.float64)
-            dst_pts = np.vstack([surf_markers[d.tag_id] for d in matched]).astype(
-                np.float64
-            ) * np.array([render_w, render_h], dtype=np.float64)
-            homography, _ = cv2.findHomography(src_pts, dst_pts)
-            if homography is not None:
-                self._ext_homography_cache[h_key] = homography
-
         homography = self._ext_homography_cache.get(h_key)
+        cached = self._ext_marker_cache.get(camera.video_path)
+        need_detect = homography is None or (
+            cached is None or abs(ext_idx - cached[0]) >= 30
+        )
+
+        if need_detect:
+            if cached is not None and cached[0] == ext_idx:
+                detections = cached[1]
+            else:
+                gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+                detections = self._get_apriltag_detector().detect(gray)
+                self._ext_marker_cache[camera.video_path] = (ext_idx, detections)
+
+            surf_markers = surface.tracker_surface.markers
+            matched = [d for d in detections if d.tag_id in surf_markers]
+            if matched:
+                src_pts = np.vstack([d.corners for d in matched]).astype(np.float64)
+                dst_pts = np.vstack([surf_markers[d.tag_id] for d in matched]).astype(
+                    np.float64
+                ) * np.array([render_w, render_h], dtype=np.float64)
+                new_h, _ = cv2.findHomography(src_pts, dst_pts)
+                if new_h is not None:
+                    homography = new_h
+                    self._ext_homography_cache[h_key] = new_h
+
         if homography is None:
             return None
 
